@@ -1,9 +1,30 @@
+# Publishes this crate to crates.io with Trusted Publishing (OIDC), then
+# creates the GitHub Release.
+#
+# No registry token is stored anywhere: the publish job asks GitHub for an
+# OIDC token, and crates.io exchanges it for a publish token that lives about
+# 30 minutes and is revoked when the job ends. crates.io accepts it only from
+# this repo, this workflow file (release.yml) and the `crates-io` environment,
+# as set in the crate's Trusted Publishing settings on crates.io.
+#
+# Release flow: merge release/<version> into main, then push the tag
+# v<version> on that merge commit. The publish job refuses a tag that does not
+# match Cargo.toml's version or is not on main. The crate is Windows-only, and
+# cargo publish builds it to verify it, so this runs on Windows.
+
 name: Release
 
 on:
   push:
     tags:
-      - "v*"
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -12,23 +33,70 @@ jobs:
   publish:
     name: Publish to crates.io
     runs-on: windows-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history, so the tag can be checked against main.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      # No build cache here on purpose: a restored target/ from another run
+      # must not be able to influence what gets published.
 
-      - name: Verify version matches tag
-        shell: pwsh
+      - name: Check the tag against Cargo.toml and main
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          $tag = "${{ github.ref_name }}" -replace '^v', ''
-          $cargo_version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
-          if ($tag -ne $cargo_version) {
-            Write-Error "Tag version ($tag) does not match Cargo.toml version ($cargo_version)"
+          set -euo pipefail
+          name=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].name')
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [ "$name" != "ergonomic-windows" ]; then
+            echo "::error::Cargo.toml names $name, expected ergonomic-windows"
             exit 1
-          }
+          fi
+          if [ "${TAG#v}" != "$version" ]; then
+            echo "::error::Tag $TAG does not match Cargo.toml version $version"
+            exit 1
+          fi
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Tag $TAG is not on main"
+            exit 1
+          fi
+          # A re-run after a successful publish must not fail on "already exists".
+          status=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -A "ergonomic-windows-release-workflow (+https://github.com/$GITHUB_REPOSITORY)" \
+            "https://crates.io/api/v1/crates/$name/$version")
+          if [ "$status" = "200" ]; then
+            echo "::notice::$name $version is already on crates.io; nothing to publish"
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          elif [ "$status" = "404" ]; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::crates.io answered HTTP $status for $name $version"
+            exit 1
+          fi
+
+      - name: Authenticate with crates.io
+        if: steps.version.outputs.published == 'false'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       - name: Publish
-        run: cargo publish --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        if: steps.version.outputs.published == 'false'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked
 
   github-release:
     name: Create GitHub Release
@@ -37,32 +105,47 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Extract changelog for version
         id: changelog
         shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          $version = "${{ github.ref_name }}" -replace '^v', ''
+          $version = $env:TAG -replace '^v', ''
           $changelog = Get-Content CHANGELOG.md -Raw
           # Extract section for this version
-          $pattern = "(?ms)## \[$version\].*?(?=## \[|$)"
+          $pattern = "(?ms)## \[$([regex]::Escape($version))\].*?(?=## \[|\z)"
           if ($changelog -match $pattern) {
             $notes = $Matches[0].Trim()
-            # Escape for GitHub Actions
-            $notes = $notes -replace '%', '%25'
-            $notes = $notes -replace "`n", '%0A'
-            $notes = $notes -replace "`r", '%0D'
-            echo "notes=$notes" >> $env:GITHUB_OUTPUT
+            # Multi-line output with a random delimiter, so changelog text
+            # cannot end the block early.
+            $delimiter = [guid]::NewGuid().ToString('N')
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "notes<<$delimiter"
+            Add-Content -Path $env:GITHUB_OUTPUT -Value $notes
+            Add-Content -Path $env:GITHUB_OUTPUT -Value $delimiter
           } else {
-            echo "notes=" >> $env:GITHUB_OUTPUT
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "notes="
           }
 
       - name: Create Release
-        uses: softprops/action-gh-release@v1
-        with:
-          body: ${{ steps.changelog.outputs.notes }}
-          generate_release_notes: ${{ steps.changelog.outputs.notes == '' }}
-          draft: false
-          prerelease: ${{ contains(github.ref_name, '-') }}
-
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          NOTES: ${{ steps.changelog.outputs.notes }}
+        run: |
+          set -euo pipefail
+          args=(--repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG")
+          if [ -n "$NOTES" ]; then
+            args+=(--notes "$NOTES")
+          else
+            args+=(--generate-notes)
+          fi
+          if [[ "$TAG" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$TAG" "${args[@]}"
